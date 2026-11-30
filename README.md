@@ -212,6 +212,13 @@ O operador pode digitar nome ou código, e o autocomplete mostra nome, UF e cód
 um trial exige informar vigência e limites comerciais e atualiza a mesma licença para
 `plano=contratado`, sem trocar o `licenca_id` nem a instalação associada.
 
+Para corrigir um cadastro feito indevidamente como contratado, use **Licenças → Detalhes →
+Retificar para trial** em `/admin_v2`. Habilite o município para avaliação e informe a data de
+início e o motivo da correção. O serviço mantém o identificador, o estado e os vínculos. Aplica
+a duração, a versão mínima e os limites de avaliação. Para uma licença ativa, a nova vigência deve
+incluir o instante da retificação. O limite deve comportar todas as instalações ativas. O Histórico registra
+o operador, o motivo e os valores anteriores e posteriores na mesma transação da retificação.
+
 Exemplo equivalente pela API:
 
 ```bash

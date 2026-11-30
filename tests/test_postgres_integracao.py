@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError
 
 from app import migracoes_schema
 from app.migracoes_schema import MigracaoSchema
@@ -165,6 +166,42 @@ def test_postgres_persiste_licenca_apos_reabrir_repositorio(banco_postgres):
         assert segundo.contar_instalacoes_ativas(licenca["licenca_id"]) == 1
     finally:
         segundo._engine.dispose()
+
+
+def test_postgres_retificacao_e_historico_sao_atomicos(banco_postgres):
+    repo = RepositorioPostgres(banco_postgres())
+    try:
+        licenca = repo.criar_licenca(_licenca())
+        licenca_id = licenca["licenca_id"]
+        instalacao_id = str(uuid.uuid4())
+        vinculo = repo.associar_instalacao(instalacao_id, licenca_id, "ativa", _AGORA)
+        repo.configurar_municipio_trial({
+            "codigo_ibge": _IBGE, "nome_municipio": "Salvador", "uf": "BA",
+            "ativo": True, "max_instalacoes_trial": 1, "atualizado_em": _AGORA,
+        })
+        dados = {
+            "inicio_em": _AGORA, "expira_em": _AGORA + timedelta(days=30),
+            "dias_offline": 2, "versao_minima": "1.0.12",
+        }
+        with repo._engine.begin() as con:
+            con.execute(text("""ALTER TABLE eventos_licenca ADD CONSTRAINT teste_auditoria
+                CHECK (acao <> 'plano_retificado')"""))
+        with pytest.raises(IntegrityError):
+            repo.retificar_para_trial(licenca_id, dados, "Erro de cadastro", "operador", _AGORA)
+        assert repo.obter_licenca(licenca_id) == licenca
+        assert repo.listar_eventos_licenca(licenca_id) == []
+        with repo._engine.begin() as con:
+            con.execute(text("ALTER TABLE eventos_licenca DROP CONSTRAINT teste_auditoria"))
+        retificada = repo.retificar_para_trial(licenca_id, dados, "Erro de cadastro", "operador", _AGORA)
+        assert retificada == repo.obter_licenca(licenca_id)
+        assert retificada["plano"] == "trial" and retificada["status"] == "ativa"
+        assert repo.obter_instalacao(instalacao_id) == vinculo
+        assert len(repo.listar_eventos_licenca(licenca_id)) == 1
+        with pytest.raises(ValueError, match="o plano da licença foi alterado"):
+            repo.atualizar_licenca(licenca_id, licenca)
+        assert repo.obter_licenca(licenca_id) == retificada
+    finally:
+        repo._engine.dispose()
 
 
 def test_postgres_emite_e_converte_trial_atomicamente(banco_postgres):

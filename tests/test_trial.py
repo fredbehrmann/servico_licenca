@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import json
 
 from app import municipios
 from tests.conftest import ADMIN, INSTALACAO_1, INSTALACAO_2, INSTALACAO_3
@@ -31,6 +32,98 @@ def _consulta(instalacao: str, versao: str = "1.0.12") -> dict:
         "versao_app": versao,
         "nonce": f"nonce-{instalacao[-4:]}-{versao}",
     }
+
+
+def _criar_para_retificar(c, agora, status="ativa"):
+    resposta = c.post("/admin/licencas", headers=_H, json={
+        "codigo_ibge": _IBGE, "status": status,
+        "inicio_em": (agora - timedelta(days=2)).isoformat(),
+        "expira_em": (agora + timedelta(days=120)).isoformat(),
+        "max_auditores": 5, "max_instalacoes_ativas": 2,
+    })
+    assert resposta.status_code == 200, resposta.text
+    return resposta.json()["licenca"]
+
+
+def test_retificacao_preserva_cadastro_e_vinculos_e_registra_historico(cliente):
+    c, _, main = cliente
+    _habilitar_trial(c, main)
+    agora = datetime.now(timezone.utc)
+    anterior = _criar_para_retificar(c, agora)
+    ids = anterior["licenca_id"]
+    for iid, status in ((INSTALACAO_1, "ativa"), (INSTALACAO_2, "contingencia")):
+        assert c.post(f"/admin/licencas/{ids}/instalacoes", headers=_H,
+                      json={"instalacao_id": iid, "status": status}).status_code == 200
+    repo = main.estado.repo
+    vinculos = repo.listar_instalacoes()
+    corpo = {"inicio_em": anterior["inicio_em"], "motivo": "Cadastro destinado à avaliação.",
+             "confirmar": True}
+    url = f"/admin/licencas/{ids}/retificar-trial"
+    assert c.post(url, json=corpo).status_code == 401
+    assert c.post(url, headers=_H, json={**corpo, "confirmar": False}).status_code == 400
+    assert c.post(url, headers=_H, json={**corpo, "motivo": "   "}).status_code == 400
+    resposta = c.post(url, headers={**_H, "X-Admin-Operador": "operador-teste"}, json=corpo)
+
+    assert resposta.status_code == 200, resposta.text
+    atual = resposta.json()["licenca"]
+    assert atual["plano"] == "trial"
+    for campo in ("licenca_id", "codigo_ibge", "criada_em", "status", "inicio_em"):
+        assert atual[campo] == anterior[campo]
+    assert datetime.fromisoformat(atual["expira_em"]) == agora + timedelta(days=28)
+    assert atual["max_instalacoes_ativas"] == 1 and atual["max_auditores"] is None
+    assert len(repo.listar_licencas()) == 1
+    assert repo.listar_instalacoes() == vinculos
+    historico = c.get(f"/admin/licencas/{ids}/historico", headers=_H).json()["eventos"]
+    assert "licenca_criada" in {evento["acao"] for evento in historico}
+    detalhes = json.loads(historico[0]["detalhes"])
+    assert historico[0]["acao"] == "plano_retificado"
+    assert detalhes["operador"] == "operador-teste" and detalhes["motivo"] == corpo["motivo"]
+    assert detalhes["antes"]["plano"] == "contratado" and detalhes["depois"]["plano"] == "trial"
+    assert detalhes["depois"]["expira_em"] == atual["expira_em"]
+    assert c.post(url, headers=_H, json=corpo).status_code == 400
+    consulta = c.post("/v1/consulta", json=_consulta(INSTALACAO_1)).json()
+    assert consulta["status"] == "ativa" and consulta["plano"] == "trial"
+
+
+def test_retificacao_recusa_vigencia_invalida_e_limite_sem_modificar_registro(cliente):
+    c, _, main = cliente
+    agora = datetime.now(timezone.utc)
+    anterior = _criar_para_retificar(c, agora)
+    ids = anterior["licenca_id"]
+    corpo = {"inicio_em": anterior["inicio_em"], "motivo": "Erro no cadastro.", "confirmar": True}
+    url = f"/admin/licencas/{ids}/retificar-trial"
+
+    main.estado.cfg = replace(main.estado.cfg, trial_ativo=False)
+    assert c.post(url, headers=_H, json=corpo).status_code == 409
+    main.estado.cfg = replace(main.estado.cfg, trial_ativo=True)
+    assert "habilite o município" in c.post(url, headers=_H, json=corpo).json()["detail"]
+    _habilitar_trial(c, main)
+    fora_da_vigencia = c.post(url, headers=_H, json={
+        **corpo, "inicio_em": (agora - timedelta(days=31)).isoformat(),
+    })
+    assert fora_da_vigencia.status_code == 400
+    assert "nova vigência" in fora_da_vigencia.json()["detail"]
+    for iid in (INSTALACAO_1, INSTALACAO_2):
+        assert c.post(f"/admin/licencas/{ids}/instalacoes", headers=_H,
+                      json={"instalacao_id": iid, "status": "ativa"}).status_code == 200
+    limite = c.post(url, headers=_H, json=corpo)
+    assert limite.status_code == 400 and "instalações ativas (2)" in limite.json()["detail"]
+    assert main.estado.repo.obter_licenca(ids) == anterior
+    assert "plano_retificado" not in {
+        evento["acao"] for evento in main.estado.repo.listar_eventos_licenca(ids)
+    }
+
+
+def test_retificacao_preserva_licenca_pendente(cliente):
+    c, _, main = cliente
+    _habilitar_trial(c, main)
+    anterior = _criar_para_retificar(c, datetime.now(timezone.utc), status="pendente")
+    resposta = c.post(f"/admin/licencas/{anterior['licenca_id']}/retificar-trial", headers=_H, json={
+        "inicio_em": anterior["inicio_em"], "motivo": "Plano incorreto no cadastro.", "confirmar": True,
+    })
+    assert resposta.status_code == 200, resposta.text
+    assert resposta.json()["licenca"]["plano"] == "trial"
+    assert resposta.json()["licenca"]["status"] == "pendente"
 
 
 def test_catalogo_autocomplete_nome_uf_e_codigo():

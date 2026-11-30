@@ -53,6 +53,7 @@ async function abrirArea(area) {
       if (sessao === sessaoPainel) {
         el("amb").textContent = info.ambiente + " · Trial " + (info.trial_ativo ? "habilitado" : "desabilitado");
       }
+      return info;
     }).catch(() => { if (sessao === sessaoPainel) consultaInfo = null; });
   }
   if (area === "instalacoes") carregarIndicadores();
@@ -233,7 +234,7 @@ function celulas(id, item, pos) {
       celula(item.codigo_ibge, "cod") + celula(item.versao_app) + estadoCelula(item.status);
   }
   if (id === "hist") {
-    return celula(quando(item.quando)) + celula(item.acao) + celula(item.detalhes, "historico-detalhes cod");
+    return celula(quando(item.quando)) + celulasHistorico(item);
   }
   if (id === "destinos") {
     const status = item.status ? " · " + item.status : " (criar ao associar)";
@@ -244,6 +245,26 @@ function celulas(id, item, pos) {
     estadoCelula(item.estado) + "<td>Preparou " + esc(item.operador_preparou || "—") +
     "<br>Aprovou " + esc(item.aprovador || "—") + "</td>" +
     acoesCelula(botao("Selecionar", "selecionarRecuperacao(" + pos + ")"));
+}
+
+function celulasHistorico(item) {
+  if (item.acao === "plano_retificado") {
+    try {
+      const {antes, depois, motivo, operador} = JSON.parse(item.detalhes);
+      const resumo = [
+        "Plano: " + antes.plano + " → " + depois.plano,
+        "Vigência anterior: " + vigencia(antes),
+        "Vigência de avaliação: " + vigencia(depois),
+        "Limite de instalações: " + antes.max_instalacoes_ativas + " → " + depois.max_instalacoes_ativas,
+        "Operador: " + operador,
+        "Motivo: " + motivo,
+      ].join("\n");
+      return celula("Plano retificado") + celula(resumo, "historico-detalhes");
+    } catch (erro) {
+      // O histórico original ainda pode ser lido se o conteúdo não seguir este formato.
+    }
+  }
+  return celula(item.acao) + celula(item.detalhes, "historico-detalhes cod");
 }
 
 function ficha(campos) {
@@ -300,7 +321,8 @@ function mostrarLicenca(item) {
     '<div class="acoes">' + botao("Ver instalações", "verVinculosDaLicenca()") +
     botao("Histórico", "verHistorico('" + id + "')") + '</div><div class="acoes">' +
     botao("Editar nome", "editarLicenca('nome')") + botao("Renovar", "editarLicenca('renovar')") +
-    (item.plano === "trial" ? botao("Converter em contrato", "editarLicenca('converter')") : "") +
+    (item.plano === "trial" ? botao("Converter em contrato", "editarLicenca('converter')") :
+      botao("Retificar para trial", "abrirRetificacaoTrial()")) +
     botao("Ativar", "alterarStatusLicenca('" + id + "','ativa')") +
     botao("Suspender", "alterarStatusLicenca('" + id + "','suspensa')") +
     botao("Revogar", "alterarStatusLicenca('" + id + "','revogada')", "perigo") + "</div>";
@@ -454,6 +476,76 @@ async function associarInstalacao() {
   } finally {
     botaoAssociar.disabled = false;
   }
+}
+
+async function abrirRetificacaoTrial() {
+  const licenca = el("ficha-detalhe").licenca;
+  const sessao = sessaoPainel;
+  let contexto;
+  try {
+    contexto = await consultaInfo || await chamar("GET", "/admin/contexto");
+  } catch (erro) { return; }
+  if (sessao !== sessaoPainel || !el("detalhe").open || el("ficha-detalhe").licenca !== licenca) return;
+  if (!contexto.trial_ativo) {
+    aviso("A avaliação está desabilitada neste ambiente.", false);
+    return;
+  }
+  el("editar-titulo").textContent = "Retificar licença para trial";
+  const salvar = el("editar-confirmar");
+  salvar.textContent = "Confirmar retificação";
+  el("editar-campos").innerHTML =
+    '<p><strong>' + esc(nomeMunicipio(licenca)) + '</strong> · ' + esc(licenca.codigo_ibge) +
+    ' · contratado → trial</p><p class="auxiliar">O estado e os vínculos serão preservados. ' +
+    'O município deve estar habilitado para avaliação e a versão mínima do SICOF passará a ser ' +
+    esc(contexto.versao_trial_minima) + '.</p>' +
+    '<label>Início da avaliação (UTC)<input name="inicio_em" type="date" required></label>' +
+    '<p id="retificacao-vigencia" class="auxiliar" aria-live="polite"></p>' +
+    '<label>Motivo da retificação<textarea name="motivo" maxlength="500" required></textarea></label>' +
+    '<p class="auxiliar">O motivo ficará no histórico da licença. Evite incluir dados pessoais ou credenciais.</p>';
+  const formulario = el("editar-form");
+  const campoInicio = formulario.elements.inicio_em;
+  campoInicio.value = dataCurta(licenca.inicio_em || licenca.criada_em);
+  function mostrarVigencia() {
+    const inicio = new Date(campoInicio.value + "T00:00:00Z");
+    if (Number.isNaN(inicio.getTime())) {
+      el("retificacao-vigencia").textContent = "Informe a data de início da avaliação.";
+      return "";
+    }
+    const fim = new Date(inicio);
+    fim.setUTCDate(fim.getUTCDate() + contexto.trial_dias);
+    const termino = dataBrasileira(fim.toISOString());
+    el("retificacao-vigencia").textContent = "A avaliação dura " + contexto.trial_dias +
+      " dias e expira em " + termino + " às 00:00 UTC.";
+    return termino;
+  }
+  campoInicio.addEventListener("input", mostrarVigencia);
+  mostrarVigencia();
+  formulario.onsubmit = async evento => {
+    evento.preventDefault();
+    const motivo = formulario.elements.motivo.value.trim();
+    const termino = mostrarVigencia();
+    if (!motivo || !termino) {
+      aviso("Informe a data de início e o motivo da retificação.", false);
+      return;
+    }
+    if (!confirm("Retificar o plano de " + nomeMunicipio(licenca) +
+      " de contratado para trial? A avaliação expira em " + termino + " às 00:00 UTC.")) return;
+    salvar.disabled = true;
+    try {
+      const id = arg(licenca.licenca_id);
+      await chamar("POST", "/admin/licencas/" + id + "/retificar-trial", {
+        inicio_em: campoInicio.value + "T00:00:00Z", motivo, confirmar: true,
+      });
+      aviso("Plano retificado para trial. A alteração foi registrada no histórico.", true);
+      atualizarAposAcao();
+      verHistorico(id);
+    } catch (erro) {
+      aviso(erro.message, false);
+    } finally {
+      salvar.disabled = false;
+    }
+  };
+  abrirDialogo("editar");
 }
 
 function editarLicenca(acao) {

@@ -25,7 +25,7 @@ import logging
 import os
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -788,6 +788,7 @@ async def contexto_admin() -> dict[str, Any]:
         "ambiente": estado.cfg.ambiente,
         "recuperacao_habilitada": estado.recuperacao_habilitada,
         "trial_ativo": estado.cfg.trial_ativo,
+        "trial_dias": estado.cfg.trial_dias,
         "versao_trial_minima": estado.cfg.versao_trial_minima,
     }
 
@@ -1199,6 +1200,39 @@ async def converter_trial(licenca_id: str, request: Request) -> dict[str, Any]:
         return {"ok": True, "licenca": convertida}
     except (licencas.LicencaInvalida, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/admin/licencas/{licenca_id}/retificar-trial", dependencies=[Depends(exigir_admin)])
+async def retificar_licenca_trial(licenca_id: str, request: Request) -> dict[str, Any]:
+    if not estado.cfg.trial_ativo:
+        raise HTTPException(status_code=409, detail="a avaliação está desabilitada neste ambiente")
+    licenca_id = _entrada_admin(validacao.uuid_canonico, licenca_id, "licenca_id")
+    corpo = await _ler_objeto_json(request, limite=validacao.MAX_CORPO_ADMIN)
+    _entrada_admin(validacao.validar_campos, corpo, {"inicio_em", "motivo", "confirmar"},
+                   obrigatorios={"inicio_em", "motivo", "confirmar"})
+    motivo = corpo["motivo"]
+    if not isinstance(motivo, str) or not 1 <= len(motivo.strip()) <= 500:
+        raise HTTPException(status_code=400, detail="informe um motivo de até 500 caracteres")
+    if corpo["confirmar"] is not True:
+        raise HTTPException(status_code=400, detail="confirme a retificação do plano")
+    try:
+        inicio = licencas.parse_data(corpo["inicio_em"], "inicio_em")
+        dados = {
+            "inicio_em": inicio,
+            "expira_em": inicio + timedelta(days=estado.cfg.trial_dias),
+            "dias_offline": estado.cfg.trial_dias_offline,
+            "versao_minima": estado.cfg.versao_trial_minima,
+        }
+        retificada = estado.repo.retificar_para_trial(
+            licenca_id, dados, motivo.strip(), request.state.admin_operador, datetime.now(timezone.utc),
+        )
+    except OverflowError:
+        raise HTTPException(status_code=400, detail="data de início fora da faixa suportada")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if retificada is None:
+        raise HTTPException(status_code=404, detail="licença não encontrada")
+    return {"ok": True, "licenca": retificada}
 
 
 @app.patch("/admin/licencas/{licenca_id}", dependencies=[Depends(exigir_admin)])

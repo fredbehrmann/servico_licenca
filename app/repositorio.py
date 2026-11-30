@@ -19,7 +19,7 @@ import hmac
 import json
 import threading
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional, Protocol
+from typing import Any, Mapping, Optional, Protocol
 from uuid import uuid4
 
 from app.listagens_painel import pagina_memoria, pagina_postgres
@@ -39,6 +39,40 @@ class RecuperacaoAutoaprovacao(ValueError):
 
 def hmac_compare_texto(a: Any, b: Any) -> bool:
     return hmac.compare_digest(str(a or ""), str(b or ""))
+
+
+def _dados_e_historico_retificacao(
+    atual: Mapping[str, Any], municipio: Optional[Mapping[str, Any]], ativas: int,
+    dados: dict[str, Any], motivo: str, operador: str, agora: datetime,
+) -> tuple[dict[str, Any], str]:
+    if (atual.get("plano") or "contratado") != "contratado":
+        raise ValueError("somente uma licença contratada pode ser retificada para trial")
+    if not municipio or not municipio["ativo"]:
+        raise ValueError("habilite o município para avaliação antes de retificar a licença")
+    limite = int(municipio["max_instalacoes_trial"])
+    if ativas > limite:
+        raise ValueError(
+            f"o limite do trial ({limite}) é menor que as instalações ativas ({ativas})"
+        )
+    if atual["status"] == "ativa" and not dados["inicio_em"] <= agora < dados["expira_em"]:
+        raise ValueError("para manter a licença ativa, a nova vigência deve incluir o momento atual")
+    novos = {
+        **dados, "plano": "trial", "max_auditores": None, "max_instalacoes_ativas": limite,
+        "atualizada_em": agora,
+    }
+    campos = (
+        "plano", "status", "inicio_em", "expira_em", "max_auditores",
+        "max_instalacoes_ativas", "dias_offline", "versao_minima",
+    )
+    antes = {campo: atual.get(campo) for campo in campos}
+    antes["plano"] = "contratado"
+    depois = {**atual, **novos}
+    detalhes = json.dumps({
+        "motivo": motivo, "operador": operador,
+        "antes": antes,
+        "depois": {campo: depois.get(campo) for campo in campos},
+    }, ensure_ascii=False, sort_keys=True, default=datetime.isoformat)
+    return novos, detalhes
 
 
 class Repositorio(Protocol):
@@ -79,6 +113,9 @@ class Repositorio(Protocol):
                              versao_minima: str) -> dict[str, Any]: ...
     def converter_trial(self, licenca_id: str,
                         dados: dict[str, Any]) -> Optional[dict[str, Any]]: ...
+    def retificar_para_trial(self, licenca_id: str, dados: dict[str, Any],
+                             motivo: str, operador: str,
+                             agora: datetime) -> Optional[dict[str, Any]]: ...
     def registrar_auditoria_admin(self, operador: str, acao: str, alvo: str,
                                   resultado: str, detalhes: str,
                                   quando: datetime) -> None: ...
@@ -224,6 +261,9 @@ class RepositorioMemoria:
         with self._lock:
             if licenca_id not in self._licencas:
                 return None
+            atual = self._licencas[licenca_id]
+            if "plano" in dados and dados["plano"] != (atual.get("plano") or "contratado"):
+                raise ValueError("o plano da licença foi alterado; recarregue o registro")
             ativas = self.contar_instalacoes_ativas(licenca_id)
             if int(dados["max_instalacoes_ativas"]) < ativas:
                 raise ValueError(
@@ -450,6 +490,25 @@ class RepositorioMemoria:
             if municipio:
                 municipio["ativo"] = False
                 municipio["atualizado_em"] = str(dados["atualizada_em"])
+            return dict(atual)
+
+    def retificar_para_trial(self, licenca_id: str, dados: dict[str, Any],
+                             motivo: str, operador: str,
+                             agora: datetime) -> Optional[dict[str, Any]]:
+        with self._lock:
+            atual = self._licencas.get(licenca_id)
+            if atual is None:
+                return None
+            novos, detalhes = _dados_e_historico_retificacao(
+                atual, self._municipios_trial.get(atual["codigo_ibge"]),
+                self.contar_instalacoes_ativas(licenca_id), dados, motivo, operador, agora,
+            )
+            novos_iso = {
+                campo: valor.isoformat() if isinstance(valor, datetime) else valor
+                for campo, valor in novos.items()
+            }
+            self.registrar_evento_licenca(licenca_id, "plano_retificado", detalhes, agora)
+            atual.update(novos_iso)
             return dict(atual)
 
     def registrar_auditoria_admin(self, operador: str, acao: str, alvo: str,
@@ -1079,6 +1138,13 @@ class RepositorioPostgres:
         from sqlalchemy import text
         with self._engine.begin() as con:
             con.execute(text("SELECT pg_advisory_xact_lock(hashtext(:l))"), {"l": licenca_id})
+            plano_atual = con.execute(text(
+                "SELECT plano FROM licencas WHERE licenca_id=:l FOR UPDATE"
+            ), {"l": licenca_id}).scalar_one_or_none()
+            if plano_atual is None:
+                return None
+            if dados["plano"] != plano_atual:
+                raise ValueError("o plano da licença foi alterado; recarregue o registro")
             ativas = con.execute(text(
                 "SELECT count(*) FROM instalacoes WHERE licenca_id=:l "
                 "AND status_instalacao='ativa'"
@@ -1093,7 +1159,7 @@ class RepositorioPostgres:
                 max_auditores=:max_auditores,
                 max_instalacoes_ativas=:max_instalacoes_ativas,
                 dias_offline=:dias_offline, versao_minima=:versao_minima,
-                atualizada_em=:atualizada_em, plano=:plano
+                atualizada_em=:atualizada_em
                 WHERE licenca_id=:licenca_id"""), {**dados, "licenca_id": licenca_id})
         return self.obter_licenca(licenca_id) if (res.rowcount or 0) else None
 
@@ -1349,6 +1415,37 @@ class RepositorioPostgres:
                     SELECT codigo_ibge FROM licencas WHERE licenca_id=:licenca_id
                 )"""), {**dados, "licenca_id": licenca_id})
         return self.obter_licenca(licenca_id)
+
+    def retificar_para_trial(self, licenca_id: str, dados: dict[str, Any],
+                             motivo: str, operador: str,
+                             agora: datetime) -> Optional[dict[str, Any]]:
+        from sqlalchemy import text
+        with self._engine.begin() as con:
+            con.execute(text("SELECT pg_advisory_xact_lock(hashtext(:l))"), {"l": licenca_id})
+            atual = con.execute(text(
+                "SELECT * FROM licencas WHERE licenca_id=:l FOR UPDATE"
+            ), {"l": licenca_id}).mappings().first()
+            if atual is None:
+                return None
+            municipio = con.execute(text("""SELECT ativo, max_instalacoes_trial
+                FROM municipios_trial WHERE codigo_ibge=:codigo"""),
+                {"codigo": atual["codigo_ibge"]},
+            ).mappings().first()
+            ativas = con.execute(text("""SELECT count(*) FROM instalacoes
+                WHERE licenca_id=:l AND status_instalacao='ativa'"""), {"l": licenca_id}).scalar_one()
+            novos, detalhes = _dados_e_historico_retificacao(
+                atual, municipio, ativas, dados, motivo, operador, agora,
+            )
+            retificada = con.execute(text("""UPDATE licencas SET plano='trial',
+                inicio_em=:inicio_em, expira_em=:expira_em, max_auditores=NULL,
+                max_instalacoes_ativas=:max_instalacoes_ativas, dias_offline=:dias_offline,
+                versao_minima=:versao_minima, atualizada_em=:atualizada_em WHERE licenca_id=:l
+                RETURNING *
+            """), {**novos, "l": licenca_id}).mappings().one()
+            con.execute(text("""INSERT INTO eventos_licenca (licenca_id, acao, detalhes, quando)
+                VALUES (:l, 'plano_retificado', :detalhes, :agora)
+            """), {"l": licenca_id, "detalhes": detalhes, "agora": agora})
+            return self._datas_iso(dict(retificada))
 
     def registrar_auditoria_admin(self, operador: str, acao: str, alvo: str,
                                   resultado: str, detalhes: str,
