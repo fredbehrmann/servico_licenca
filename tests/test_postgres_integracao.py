@@ -239,6 +239,43 @@ def test_postgres_cria_trial_na_primeira_associacao_administrativa(banco_postgre
         repo._engine.dispose()
 
 
+def test_postgres_paginas_do_painel_filtram_no_banco(banco_postgres):
+    repo = RepositorioPostgres(banco_postgres())
+    filtros = dict.fromkeys(("termo", "ibge", "licenca", "estado"), "")
+    try:
+        licenca = repo.criar_licenca(_licenca(limite_instalacoes=21))
+        licenca_id = licenca["licenca_id"]
+        repo.registrar_evento_licenca(licenca_id, "criada", "", _AGORA)
+        repo.configurar_municipio_trial({
+            "codigo_ibge": "3550308", "nome_municipio": "São Paulo", "uf": "SP",
+            "ativo": True, "max_instalacoes_trial": 1, "atualizado_em": _AGORA,
+        })
+        repo.revogar_municipio("1302603")
+        for n in range(21):
+            instalacao_id = str(uuid.uuid4())
+            quando = _AGORA + timedelta(seconds=n)
+            repo.associar_instalacao(instalacao_id, licenca_id, "ativa", quando)
+            repo.registrar_tentativa(instalacao_id, _IBGE, "1.0.12", "ativa", quando)
+        vinculos = repo.pagina_painel("vinculos", 2, 10, {
+            **filtros, "ibge": _IBGE, "licenca": licenca_id, "estado": "ativa",
+        })
+        assert vinculos["total"] == 21 and len(vinculos["itens"]) == 10
+        assert datetime.fromisoformat(vinculos["itens"][0]["associada_em"]) == _AGORA + timedelta(seconds=10)
+        assert vinculos["itens"][0]["nome_municipio"] == "Salvador"
+        for secao, total in {
+            "licencas": 1, "destinos": 2, "instalacoes": 21, "trial": 1,
+            "revogados": 1, "consultas": 21, "historico": 1, "recuperacoes": 0,
+        }.items():
+            pagina = repo.pagina_painel(secao, 1, 10, {
+                **filtros, "licenca": licenca_id if secao == "historico" else "",
+            })
+            assert pagina["total"] == total and len(pagina["itens"]) == min(10, total), secao
+        assert repo.totais_painel() == {"instalacoes": 21, "ativas": 21, "municipios_revogados": 1}
+        assert repo.pagina_painel("licencas", 1, 10, {**filtros, "termo": "%"})["total"] == 0
+    finally:
+        repo._engine.dispose()
+
+
 def test_postgres_transfere_instalacao_ativa_para_licenca_de_outro_municipio(
     banco_postgres,
 ):

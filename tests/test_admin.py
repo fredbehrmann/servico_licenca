@@ -4,6 +4,12 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import time
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+
+from app import admin_auth
 
 from tests.conftest import ADMIN, INSTALACAO_1, INSTALACAO_2, INSTALACAO_3
 
@@ -38,6 +44,46 @@ def test_pagina_admin_tem_logo_e_consultas(cliente):
     assert "<th>IBGE</th>" in r.text            # vínculo municipal visível na listagem
     assert "Ver instalações" in r.text
     assert "ultima_versao_app" in r.text
+
+
+def test_previa_e_painel_atual_coexistem_com_as_mesmas_protecoes(cliente):
+    c, _, _ = cliente
+    atual = c.get("/admin")
+    previa = c.get("/admin_v2")
+
+    assert atual.status_code == previa.status_code == 200
+    assert 'data-paginacao="rel"' not in atual.text
+    assert 'data-paginacao="rel"' in previa.text
+    assert 'href="/admin"' in previa.text
+    for cabecalho in ("Cache-Control", "Content-Security-Policy", "X-Frame-Options"):
+        assert previa.headers[cabecalho] == atual.headers[cabecalho]
+    assert c.get("/admin/painel/listas/licencas").status_code == 401
+    assert c.get("/admin/painel/listas/licencas", headers=_H).status_code == 200
+
+
+@pytest.mark.parametrize(("painel", "destino"), [
+    ("", "/admin"),
+    ("v2", "/admin_v2"),
+    ("https://exemplo.test/", "/admin"),
+])
+def test_login_institucional_retorna_ao_painel_de_origem(cliente, monkeypatch, painel, destino):
+    c, _, _ = cliente
+    monkeypatch.setattr(admin_auth, "trocar_codigo", lambda *args: "id-token-teste")
+    monkeypatch.setattr(admin_auth, "validar_id_token", lambda *args: {
+        "sub": "operador-teste", "exp": int(time.time()) + 300,
+        "groups": ["grupo-licencas"], "amr": ["mfa"],
+    })
+
+    login = c.get("/admin/login", params={"painel": painel}, follow_redirects=False)
+    assert login.status_code == 302
+    consulta = parse_qs(urlsplit(login.headers["Location"]).query)
+    assert consulta["redirect_uri"] == ["https://servico.test/admin/callback"]
+    retorno = c.get("/admin/callback", params={"code": "teste", "state": consulta["state"][0]},
+                    follow_redirects=False)
+
+    assert retorno.status_code == 303
+    assert retorno.headers["Location"] == destino
+    assert c.get("/admin/painel/listas/licencas").status_code == 200
 
 
 def test_admin_sem_token_401(cliente):

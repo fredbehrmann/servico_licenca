@@ -22,6 +22,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional, Protocol
 from uuid import uuid4
 
+from app.listagens_painel import pagina_memoria, pagina_postgres
+
 
 class RecuperacaoDuplicada(ValueError):
     pass
@@ -40,6 +42,9 @@ def hmac_compare_texto(a: Any, b: Any) -> bool:
 
 
 class Repositorio(Protocol):
+    def pagina_painel(self, secao: str, pagina: int, tamanho: int,
+                      filtros: dict[str, str]) -> dict[str, Any]: ...
+    def totais_painel(self) -> dict[str, int]: ...
     def obter_instalacao(self, instalacao_id: str) -> Optional[dict[str, Any]]: ...
     def municipio_revogado(self, codigo_ibge: str) -> bool: ...
     def autorizar(self, instalacao_id: str, codigo_ibge: str,
@@ -105,6 +110,15 @@ class Repositorio(Protocol):
 
 
 class RepositorioMemoria:
+    pagina_painel = pagina_memoria
+
+    def totais_painel(self) -> dict[str, int]:
+        with self._lock:
+            ativas = sum(i["status_instalacao"] == "ativa" if i.get("status_instalacao")
+                         else not i["revogada"] for i in self._inst.values())
+            return {"instalacoes": len(self._inst), "ativas": ativas,
+                    "municipios_revogados": len(self._munic_revogados)}
+
     def __init__(self) -> None:
         self._inst: dict[str, dict[str, Any]] = {}
         self._licencas: dict[str, dict[str, Any]] = {}
@@ -716,6 +730,16 @@ class RepositorioMemoria:
 
 class RepositorioPostgres:
     """Implementação Postgres. SQLAlchemy é importado só aqui, sob demanda."""
+
+    pagina_painel = pagina_postgres
+
+    def totais_painel(self) -> dict[str, int]:
+        from sqlalchemy import text
+        with self._engine.connect() as con:
+            return dict(con.execute(text("""SELECT count(*) AS instalacoes,
+                count(*) FILTER (WHERE COALESCE(status_instalacao='ativa', NOT revogada)) AS ativas,
+                (SELECT count(*) FROM municipios_revogados) AS municipios_revogados
+                FROM instalacoes""")).mappings().one())
 
     def __init__(self, database_url: str) -> None:
         from sqlalchemy import create_engine

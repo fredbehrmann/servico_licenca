@@ -145,7 +145,7 @@ def _ler_cookie(valor: str, segredo: str, *, agora: int | None = None) -> dict[s
 
 
 def criar_inicio_login(
-    cfg: ConfiguracaoOidc, *, agora: int | None = None,
+    cfg: ConfiguracaoOidc, *, agora: int | None = None, painel_v2: bool = False,
 ) -> tuple[str, str]:
     if not cfg.configurado:
         raise ErroAutenticacao("OIDC não configurado")
@@ -154,13 +154,16 @@ def criar_inicio_login(
     nonce = secrets.token_urlsafe(24)
     verifier = secrets.token_urlsafe(48)
     challenge = _b64url_codificar(hashlib.sha256(verifier.encode("ascii")).digest())
-    transacao = _assinar_cookie({
+    inicio = {
         "tipo": "login",
         "state": state,
         "nonce": nonce,
         "verifier": verifier,
         "exp": instante + TTL_LOGIN,
-    }, cfg.session_secret)
+    }
+    if painel_v2:
+        inicio["painel_v2"] = True
+    transacao = _assinar_cookie(inicio, cfg.session_secret)
     consulta = urllib.parse.urlencode({
         "client_id": cfg.client_id,
         "response_type": "code",

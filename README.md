@@ -51,7 +51,9 @@ Os endpoints administrativos aceitam temporariamente
 `Authorization: Bearer <ADMIN_TOKEN>`. Em produção, também é obrigatório informar
 `X-Admin-Operador`, usado na auditoria, mas esse identificador não constitui um
 segundo fator de autenticação. A página `/admin` é um shell público e não carrega
-dados sem a credencial correta. Acesse em `https://licenca.techfisco.com.br/admin`.
+dados sem a credencial correta. Acesse o painel atual em `https://licenca.techfisco.com.br/admin`
+ou a prévia em `https://licenca.techfisco.com.br/admin_v2`. Ambos usam as credenciais e os dados
+do ambiente acessado. Ações administrativas na prévia também são aplicadas nesse ambiente.
 
 ## Validação das entradas
 

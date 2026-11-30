@@ -269,13 +269,13 @@ def test_api_transfere_instalacao_com_confirmacao_e_preserva_historico(
 
 def test_painel_expoe_operacoes_contratuais(cliente):
     c, _, _ = cliente
-    texto = c.get("/admin").text
+    texto = c.get("/admin_v2").text
     for trecho in (
         "Nova licença contratual", "Associar instalação", "Renovar", "Histórico",
         "Nome do município", "Consultar instalações de uma licença",
         "Data e hora", "f_licenca", "f_municipio", "f_estado",
-        "_porPaginaRelacionamentos = 10", "verInstalacoesMunicipio",
-        "ultima_versao_app", "trial (criar ao associar)",
+        'data-paginacao="rel"', "verInstalacoesMunicipio",
+        "ultima_versao_app", " (criar ao associar)",
         "/admin/municipios-trial/",
     ):
         assert trecho in texto

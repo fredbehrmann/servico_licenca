@@ -34,6 +34,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app import admin_auth, contrato, licencas, municipios, recuperacao_senha, validacao
 from app.painel import PAGINA_ADMIN
+from app.painel_v2 import PAGINA_ADMIN_V2
 from app.assinador import Assinador, assinador_do_ambiente
 from app.assinador_recuperacao import (
     AssinadorRecuperacao,
@@ -279,9 +280,9 @@ def _startup() -> None:
 
 
 @app.get("/admin/login")
-async def admin_login() -> RedirectResponse:
+async def admin_login(painel: str = "") -> RedirectResponse:
     try:
-        url, transacao = admin_auth.criar_inicio_login(estado.oidc)
+        url, transacao = admin_auth.criar_inicio_login(estado.oidc, painel_v2=painel == "v2")
     except admin_auth.ErroAutenticacao as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     resposta = RedirectResponse(url, status_code=302)
@@ -325,7 +326,8 @@ async def admin_callback(request: Request) -> RedirectResponse:
     except admin_auth.ErroAutenticacao as exc:
         _log.warning("callback OIDC recusado: %s", type(exc).__name__)
         raise HTTPException(status_code=401, detail=str(exc))
-    resposta = RedirectResponse("/admin", status_code=303)
+    destino = "/admin_v2" if transacao.get("painel_v2") is True else "/admin"
+    resposta = RedirectResponse(destino, status_code=303)
     resposta.delete_cookie(admin_auth.COOKIE_LOGIN, path="/admin")
     resposta.set_cookie(
         admin_auth.COOKIE_SESSAO,
@@ -682,6 +684,50 @@ async def listar() -> dict[str, Any]:
     return {"ok": True, "instalacoes": estado.repo.listar_instalacoes()}
 
 
+def _pagina_painel(secao: str, pagina: int, por_pagina: int, **filtros: str) -> dict[str, Any]:
+    if pagina < 1 or por_pagina not in {10, 25, 50}:
+        raise HTTPException(status_code=400, detail="página inválida ou tamanho diferente de 10, 25 ou 50")
+    parametros = dict.fromkeys(("termo", "ibge", "licenca", "estado"), "")
+    parametros.update(filtros)
+    return estado.repo.pagina_painel(secao, pagina, por_pagina, parametros)
+
+
+@app.get("/admin/painel/listas/{secao}", dependencies=[Depends(exigir_admin)])
+def lista_painel(
+    secao: str, pagina: int = 1, por_pagina: int = 10, termo: str = "",
+    ibge: str = "", licenca: str = "", estado_instalacao: str = "",
+) -> dict[str, Any]:
+    if secao not in {"licencas", "destinos", "instalacoes", "vinculos", "trial",
+                     "revogados", "consultas", "historico"}:
+        raise HTTPException(status_code=404, detail="listagem não encontrada")
+    if ibge:
+        ibge = _entrada_admin(validacao.codigo_ibge, ibge)
+    if licenca:
+        licenca = _entrada_admin(validacao.uuid_canonico, licenca, "licenca_id")
+    if secao == "historico" and (not licenca or estado.repo.obter_licenca(licenca) is None):
+        raise HTTPException(status_code=404, detail="licença não encontrada")
+    if estado_instalacao and estado_instalacao not in licencas.STATUS_INSTALACAO:
+        raise HTTPException(status_code=400, detail="estado de instalação inválido")
+    if len(termo) > 160:
+        raise HTTPException(status_code=400, detail="a busca deve ter até 160 caracteres")
+    return _pagina_painel(secao, pagina, por_pagina, termo=termo.strip().lower(),
+                          ibge=ibge, licenca=licenca, estado=estado_instalacao)
+
+
+@app.get("/admin/painel/instalacao/{instalacao_id}", dependencies=[Depends(exigir_admin)])
+def contexto_instalacao_painel(instalacao_id: str) -> dict[str, Any]:
+    instalacao_id = _entrada_admin(validacao.uuid_canonico, instalacao_id)
+    instalacao = estado.repo.obter_instalacao(instalacao_id)
+    licenca_id = (instalacao or {}).get("licenca_id")
+    return {"instalacao": instalacao,
+            "licenca": estado.repo.obter_licenca(licenca_id) if licenca_id else None}
+
+
+@app.get("/admin/painel/resumo", dependencies=[Depends(exigir_admin)])
+def resumo_painel() -> dict[str, Any]:
+    return estado.repo.totais_painel()
+
+
 @app.get("/admin/suporte/instalacoes", dependencies=[Depends(exigir_admin)])
 async def suporte_instalacoes(termo: str = "") -> dict[str, Any]:
     filtro = str(termo or "").strip().lower()
@@ -1021,6 +1067,13 @@ async def listar_recuperacoes_admin(
     return {"ok": True, "recuperacoes": [_registro_recuperacao_publico(i) for i in itens]}
 
 
+@app.get("/admin/painel/recuperacoes", dependencies=[Depends(exigir_recuperacao_admin_token)])
+def pagina_recuperacoes_admin(pagina: int = 1, por_pagina: int = 10) -> dict[str, Any]:
+    resultado = _pagina_painel("recuperacoes", pagina, por_pagina)
+    resultado["itens"] = [_registro_recuperacao_publico(i) for i in resultado["itens"]]
+    return resultado
+
+
 @app.get("/admin/recuperacoes/{request_id}")
 async def obter_recuperacao_admin(
     request_id: str,
@@ -1343,6 +1396,12 @@ async def historico_licenca(licenca_id: str, limite: int = 100) -> dict[str, Any
 async def painel_admin() -> HTMLResponse:
     """Shell público; dados exigem sessão OIDC ou credencial legada permitida."""
     return HTMLResponse(PAGINA_ADMIN)
+
+
+@app.get("/admin_v2", response_class=HTMLResponse)
+async def painel_admin_v2() -> HTMLResponse:
+    """Interface optativa, protegida pelos mesmos endpoints administrativos."""
+    return HTMLResponse(PAGINA_ADMIN_V2)
 
 
 # ─── Saúde ───────────────────────────────────────────────────────────────────
