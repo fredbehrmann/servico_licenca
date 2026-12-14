@@ -239,6 +239,61 @@ def test_trial_pode_ser_revogado_mas_nao_renovado_como_contrato(cliente):
     assert c.post("/v1/consulta", json=_consulta(INSTALACAO_1)).json()["status"] == "revogada"
 
 
+def test_prorrogacao_trial_atualiza_vigencia_e_historico_sem_trocar_plano(cliente):
+    c, _, main = cliente
+    _habilitar_trial(c, main)
+    c.post("/v1/consulta", json=_consulta(INSTALACAO_1))
+    repo = main.estado.repo
+    vinculo = repo.obter_instalacao(INSTALACAO_1)
+    licenca_id = vinculo["licenca_id"]
+    anterior = repo.obter_licenca(licenca_id)
+    fim = (datetime.fromisoformat(anterior["expira_em"]) + timedelta(days=31)).isoformat()
+    url = f"/admin/licencas/{licenca_id}/prorrogar-trial"
+    assert c.post(url, json={"expira_em": fim}).status_code == 401
+    assert c.post(url, headers=_H, json={"expira_em": anterior["expira_em"]}).status_code == 400
+    resposta = c.post(url, headers={**_H, "X-Admin-Operador": "operador-teste"}, json={"expira_em": fim})
+    assert resposta.status_code == 200, resposta.text
+    atual = resposta.json()["licenca"]
+    assert atual == {**anterior, "expira_em": fim, "atualizada_em": atual["atualizada_em"]}
+    assert repo.obter_instalacao(INSTALACAO_1) == vinculo
+    assert c.post(url, headers=_H, json={"expira_em": fim}).status_code == 400
+    leitura = c.post("/v1/consulta", json=_consulta(INSTALACAO_1)).json()
+    assert (leitura["status"], leitura["plano"], leitura["expira_em"]) == ("ativa", "trial", fim)
+    eventos = c.get(f"/admin/licencas/{licenca_id}/historico", headers=_H).json()["eventos"]
+    assert [e["acao"] for e in eventos] == ["trial_prorrogado", "trial_emitido"]
+    detalhes = json.loads(eventos[0]["detalhes"])
+    assert detalhes["expira_em_anterior"] == anterior["expira_em"]
+    assert detalhes["expira_em"] == fim
+    assert detalhes["operador"] == "operador-teste"
+
+
+def test_prorrogacao_trial_respeita_status_e_outra_licenca_em_aberto(cliente):
+    c, _, main = cliente
+    _habilitar_trial(c, main)
+    c.post("/v1/consulta", json=_consulta(INSTALACAO_1))
+    licenca_id = main.estado.repo.obter_instalacao(INSTALACAO_1)["licenca_id"]
+    rota = f"/admin/licencas/{licenca_id}"
+    url = rota + "/prorrogar-trial"
+    agora = datetime.now(timezone.utc)
+
+    c.patch(rota, headers=_H, json={"status": "suspensa"})
+    resposta = c.post(url, headers=_H, json={"expira_em": (agora + timedelta(days=45)).isoformat()})
+    assert resposta.json()["licenca"]["status"] == "suspensa"
+    c.patch(rota, headers=_H, json={"status": "expirada"})
+    resposta = c.post(url, headers=_H, json={"expira_em": (agora + timedelta(days=60)).isoformat()})
+    assert resposta.json()["licenca"]["status"] == "ativa"
+    c.patch(rota, headers=_H, json={"status": "revogada"})
+    fim = (agora + timedelta(days=75)).isoformat()
+    assert c.post(url, headers=_H, json={"expira_em": fim}).status_code == 400
+    c.patch(rota, headers=_H, json={"status": "expirada"})
+    contrato = _criar_para_retificar(c, agora)
+    assert c.post(url, headers=_H, json={"expira_em": fim}).json()["detail"] == (
+        "o município já possui outra licença em aberto"
+    )
+    assert c.post(f"/admin/licencas/{contrato['licenca_id']}/prorrogar-trial",
+                  headers=_H, json={"expira_em": fim}).status_code == 400
+
+
 def test_conversao_preserva_licenca_e_instalacao(cliente):
     c, _, main = cliente
     _habilitar_trial(c, main)

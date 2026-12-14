@@ -248,6 +248,22 @@ function celulas(id, item, pos) {
 }
 
 function celulasHistorico(item) {
+  if (item.acao === "trial_prorrogado") {
+    try {
+      const dados = JSON.parse(item.detalhes);
+      const linhas = [
+        "Vencimento anterior: " + dataBrasileira(dados.expira_em_anterior),
+        "Novo vencimento: " + dataBrasileira(dados.expira_em),
+        "Operador: " + dados.operador,
+      ];
+      if (dados.status_anterior !== dados.status_atual) {
+        linhas.push("Estado: " + dados.status_anterior + " → " + dados.status_atual);
+      }
+      return celula("Trial prorrogado") + celula(linhas.join("\n"), "historico-detalhes");
+    } catch {
+      return celula(item.acao) + celula(item.detalhes, "historico-detalhes cod");
+    }
+  }
   if (item.acao === "plano_retificado") {
     try {
       const {antes, depois, motivo, operador} = JSON.parse(item.detalhes);
@@ -320,7 +336,10 @@ function mostrarLicenca(item) {
   el("ficha-detalhe").innerHTML = ficha(campos) +
     '<div class="acoes">' + botao("Ver instalações", "verVinculosDaLicenca()") +
     botao("Histórico", "verHistorico('" + id + "')") + '</div><div class="acoes">' +
-    botao("Editar nome", "editarLicenca('nome')") + botao("Renovar", "editarLicenca('renovar')") +
+    botao("Editar nome", "editarLicenca('nome')") +
+    (item.plano === "trial"
+      ? (item.status === "revogada" ? "" : botao("Prorrogar trial", "editarLicenca('prorrogar')"))
+      : botao("Renovar", "editarLicenca('renovar')")) +
     (item.plano === "trial" ? botao("Converter em contrato", "editarLicenca('converter')") :
       botao("Retificar para trial", "abrirRetificacaoTrial()")) +
     botao("Ativar", "alterarStatusLicenca('" + id + "','ativa')") +
@@ -552,12 +571,22 @@ function editarLicenca(acao) {
   const licenca = el("ficha-detalhe").licenca;
   const converter = acao === "converter";
   const nome = acao === "nome";
-  const titulo = nome ? "Editar nome do município" : (converter ? "Converter em contrato" : "Renovar licença");
+  const prorrogar = acao === "prorrogar";
+  const titulos = {
+    nome: ["Editar nome do município", "Salvar nome"],
+    converter: ["Converter em contrato", "Converter"],
+    renovar: ["Renovar licença", "Renovar"],
+    prorrogar: ["Prorrogar trial", "Prorrogar"],
+  };
+  const [titulo, textoBotao] = titulos[acao];
   el("editar-titulo").textContent = titulo;
-  el("editar-confirmar").textContent = nome ? "Salvar nome" : (converter ? "Converter" : "Renovar");
+  el("editar-confirmar").textContent = textoBotao;
   el("editar-campos").innerHTML = nome
     ? '<label>Nome do município<input name="nome" value="' + esc(licenca.nome_municipio || "") + '"></label>'
-    : '<label>Data final da vigência<input name="fim" type="date"></label>' +
+    : (prorrogar ? '<p class="auxiliar">Vencimento atual: ' + esc(dataBrasileira(licenca.expira_em)) +
+      '. O plano trial e os vínculos serão preservados.' +
+      (licenca.status === "expirada" ? " A prorrogação reativa a licença." : "") + '</p>' : "") +
+      '<label>Nova data final da vigência<input name="fim" type="date" required></label>' +
       (converter ? '<div class="linha"><div><label>Máximo de auditores<input name="aud" type="number" value="5"></label></div>' +
         '<div><label>Máximo de instalações ativas<input name="inst" type="number" value="1"></label></div></div>' : "");
   el("editar-form").onsubmit = async evento => {
@@ -572,10 +601,15 @@ function editarLicenca(acao) {
       aviso("Preencha os campos da operação.", false);
       return;
     }
-    if (!nome && !confirm(converter
-      ? "Converter o trial no contrato até " + fim + "? O mesmo vínculo será preservado."
-      : "Renovar esta licença até " + fim + "?")) return;
-    const corpo = nome ? {nome_municipio: nomeMunicipio} : {status: "ativa", expira_em: fim + "T23:59:59+00:00"};
+    const confirmacoes = {
+      converter: "Converter o trial no contrato até " + fim + "? O mesmo vínculo será preservado.",
+      renovar: "Renovar esta licença até " + fim + "?",
+      prorrogar: "Prorrogar o trial até " + dataBrasileira(fim) + "?",
+    };
+    if (!nome && !confirm(confirmacoes[acao])) return;
+    const expira_em = fim + "T23:59:59+00:00";
+    const corpo = nome ? {nome_municipio: nomeMunicipio} :
+      (prorrogar ? {expira_em} : {status: "ativa", expira_em});
     if (converter) Object.assign(corpo, {
       inicio_em: new Date().toISOString().slice(0, 10) + "T00:00:00+00:00",
       max_auditores: aud, max_instalacoes_ativas: inst, dias_offline: 7, versao_minima: "1.0.0",
@@ -583,10 +617,16 @@ function editarLicenca(acao) {
     const salvar = el("editar-confirmar");
     salvar.disabled = true;
     try {
-      await chamar(converter ? "POST" : "PATCH", rota + (converter ? "/converter-contrato" : ""), corpo);
-      aviso(nome ? "Nome do município atualizado." : (converter ? "Trial convertido em contrato." : "Licença renovada."), true);
+      const caminho = converter ? "/converter-contrato" : (prorrogar ? "/prorrogar-trial" : "");
+      await chamar(caminho ? "POST" : "PATCH", rota + caminho, corpo);
+      const mensagens = {
+        nome: "Nome do município atualizado.", converter: "Trial convertido em contrato.",
+        renovar: "Licença renovada.", prorrogar: "Trial prorrogado até " + dataBrasileira(fim) + ".",
+      };
+      aviso(mensagens[acao], true);
       atualizarAposAcao();
     } catch (erro) {
+      el("editar").querySelector(".erro-formulario").textContent = erro.message;
       aviso(erro.message, false);
     } finally {
       salvar.disabled = false;

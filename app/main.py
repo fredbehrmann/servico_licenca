@@ -1235,6 +1235,24 @@ async def retificar_licenca_trial(licenca_id: str, request: Request) -> dict[str
     return {"ok": True, "licenca": retificada}
 
 
+@app.post("/admin/licencas/{licenca_id}/prorrogar-trial", dependencies=[Depends(exigir_admin)])
+async def prorrogar_trial(licenca_id: str, request: Request) -> dict[str, Any]:
+    licenca_id = _entrada_admin(validacao.uuid_canonico, licenca_id, "licenca_id")
+    corpo = await _ler_objeto_json(request, limite=validacao.MAX_CORPO_ADMIN)
+    _entrada_admin(validacao.validar_campos, corpo, {"expira_em"},
+                   obrigatorios={"expira_em"})
+    try:
+        fim = licencas.parse_data(corpo["expira_em"], "expira_em")
+        prorrogada = estado.repo.prorrogar_trial(
+            licenca_id, fim, request.state.admin_operador, datetime.now(timezone.utc),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if prorrogada is None:
+        raise HTTPException(status_code=404, detail="licença não encontrada")
+    return {"ok": True, "licenca": prorrogada}
+
+
 @app.patch("/admin/licencas/{licenca_id}", dependencies=[Depends(exigir_admin)])
 async def atualizar_licenca(licenca_id: str, request: Request) -> dict[str, Any]:
     licenca_id = _entrada_admin(validacao.uuid_canonico, licenca_id, "licenca_id")
@@ -1251,7 +1269,9 @@ async def atualizar_licenca(licenca_id: str, request: Request) -> dict[str, Any]
         dados = licencas.normalizar_atualizacao(
             existente, corpo, confirmar_encurtamento=confirmar,
         )
-        atualizada = estado.repo.atualizar_licenca(licenca_id, dados)
+        atualizada = estado.repo.atualizar_licenca(
+            licenca_id, dados, revisao=existente.get("atualizada_em"),
+        )
         if atualizada is None:
             raise HTTPException(status_code=404, detail="licença não encontrada")
         estado.repo.registrar_evento_licenca(

@@ -168,6 +168,41 @@ def test_postgres_persiste_licenca_apos_reabrir_repositorio(banco_postgres):
         segundo._engine.dispose()
 
 
+def test_postgres_prorrogacao_trial_preserva_registro_e_rejeita_edicao_desatualizada(banco_postgres):
+    repo = RepositorioPostgres(banco_postgres())
+    try:
+        repo.configurar_municipio_trial({
+            "codigo_ibge": _IBGE, "nome_municipio": "Salvador", "uf": "BA",
+            "ativo": True, "max_instalacoes_trial": 1, "atualizado_em": _AGORA,
+        })
+        instalacao_id = str(uuid.uuid4())
+        emitida = repo.emitir_trial_se_elegivel(instalacao_id, _IBGE, _AGORA, 30, 2, "1.0.12")
+        anterior = emitida["licenca"]
+        licenca_id = anterior["licenca_id"]
+        fim = _AGORA + timedelta(days=61)
+        agora = _AGORA + timedelta(days=31)
+        atual = repo.prorrogar_trial(licenca_id, fim, "Operador", agora)
+        assert atual["plano"] == "trial"
+        assert datetime.fromisoformat(atual["expira_em"]) == fim
+        assert repo.obter_instalacao(instalacao_id) == emitida["instalacao"]
+        evento = repo.listar_eventos_licenca(licenca_id)[0]
+        assert evento["acao"] == "trial_prorrogado"
+        assert datetime.fromisoformat(json.loads(evento["detalhes"])["expira_em"]) == fim
+        with pytest.raises(ValueError, match="outra operação"):
+            repo.atualizar_licenca(licenca_id, anterior, revisao=anterior["atualizada_em"])
+        assert repo.obter_licenca(licenca_id) == atual
+        repo.atualizar_licenca(licenca_id, {**atual, "status": "expirada"})
+        repo.criar_licenca(_licenca())
+        with pytest.raises(ValueError, match="outra licença em aberto"):
+            repo.prorrogar_trial(licenca_id, fim + timedelta(days=30), "Operador", agora)
+        assert repo.obter_licenca(licenca_id)["status"] == "expirada"
+        assert [e["acao"] for e in repo.listar_eventos_licenca(licenca_id)] == [
+            "trial_prorrogado", "trial_emitido",
+        ]
+    finally:
+        repo._engine.dispose()
+
+
 def test_postgres_retificacao_e_historico_sao_atomicos(banco_postgres):
     repo = RepositorioPostgres(banco_postgres())
     try:

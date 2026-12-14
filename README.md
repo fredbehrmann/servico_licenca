@@ -219,6 +219,11 @@ a duração, a versão mínima e os limites de avaliação. Para uma licença at
 incluir o instante da retificação. O limite deve comportar todas as instalações ativas. O Histórico registra
 o operador, o motivo e os valores anteriores e posteriores na mesma transação da retificação.
 
+Em `/admin_v2`, use **Licenças → Detalhes → Prorrogar trial** para estender uma avaliação existente.
+A nova data precisa ser posterior ao vencimento atual. O plano, o início e os vínculos são preservados.
+Uma licença expirada volta ao estado ativo se não houver outra licença em aberto para o município.
+O Histórico registra o operador e os vencimentos anterior e novo.
+
 Exemplo equivalente pela API:
 
 ```bash

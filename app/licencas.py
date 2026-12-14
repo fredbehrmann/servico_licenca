@@ -159,7 +159,8 @@ def normalizar_atualizacao(
         nao_permitidos = set(corpo) - {"status", "nome_municipio"}
         if nao_permitidos:
             raise LicencaInvalida(
-                "vigência e limites do trial são fixos; use a conversão para contrato"
+                "para estender a vigência do trial, use Prorrogar trial no /admin_v2; "
+                "a mudança de limites exige conversão para contrato"
             )
         atualizado = dict(existente)
         if "status" in corpo:

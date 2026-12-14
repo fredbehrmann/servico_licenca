@@ -22,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Optional, Protocol
 from uuid import uuid4
 
+from app.licencas import parse_data
 from app.listagens_painel import pagina_memoria, pagina_postgres
 
 
@@ -35,6 +36,33 @@ class RecuperacaoEstadoInvalido(ValueError):
 
 class RecuperacaoAutoaprovacao(ValueError):
     pass
+
+
+def _dados_prorrogacao_trial(
+    atual: Mapping[str, Any], novo_fim: datetime, operador: str, agora: datetime,
+) -> tuple[str, str]:
+    if atual.get("plano") != "trial":
+        raise ValueError("somente uma licença trial pode ser prorrogada por esta ação")
+    status = atual["status"]
+    if status == "revogada":
+        raise ValueError("uma licença trial revogada não pode ser prorrogada")
+    fim_anterior = atual["expira_em"]
+    if isinstance(fim_anterior, str):
+        fim_anterior = parse_data(fim_anterior, "vigência atual")
+    if novo_fim <= agora or (fim_anterior is not None and novo_fim <= fim_anterior):
+        raise ValueError("a nova data final deve ser posterior à vigência atual e ao momento da prorrogação")
+    inicio = atual["inicio_em"]
+    if isinstance(inicio, str):
+        inicio = parse_data(inicio, "início da vigência")
+    if inicio is None or novo_fim <= inicio:
+        raise ValueError("a nova data final deve ser posterior ao início da avaliação")
+    status_novo = "ativa" if status == "expirada" else status
+    detalhes = json.dumps({
+        "operador": operador,
+        "expira_em_anterior": fim_anterior.isoformat() if fim_anterior else None,
+        "expira_em": novo_fim.isoformat(), "status_anterior": status, "status_atual": status_novo,
+    }, ensure_ascii=False, sort_keys=True)
+    return status_novo, detalhes
 
 
 def hmac_compare_texto(a: Any, b: Any) -> bool:
@@ -95,7 +123,10 @@ class Repositorio(Protocol):
     def obter_licenca(self, licenca_id: str) -> Optional[dict[str, Any]]: ...
     def listar_licencas(self) -> list[dict[str, Any]]: ...
     def atualizar_licenca(self, licenca_id: str,
-                          dados: dict[str, Any]) -> Optional[dict[str, Any]]: ...
+                          dados: dict[str, Any], *,
+                          revisao: Optional[str] = None) -> Optional[dict[str, Any]]: ...
+    def prorrogar_trial(self, licenca_id: str, novo_fim: datetime, operador: str,
+                        agora: datetime) -> Optional[dict[str, Any]]: ...
     def associar_instalacao(self, instalacao_id: str, licenca_id: str,
                             status: str, quando: datetime) -> dict[str, Any]: ...
     def contar_instalacoes_ativas(self, licenca_id: str) -> int: ...
@@ -257,13 +288,16 @@ class RepositorioMemoria:
         ]
 
     def atualizar_licenca(self, licenca_id: str,
-                          dados: dict[str, Any]) -> Optional[dict[str, Any]]:
+                          dados: dict[str, Any], *,
+                          revisao: Optional[str] = None) -> Optional[dict[str, Any]]:
         with self._lock:
             if licenca_id not in self._licencas:
                 return None
             atual = self._licencas[licenca_id]
             if "plano" in dados and dados["plano"] != (atual.get("plano") or "contratado"):
                 raise ValueError("o plano da licença foi alterado; recarregue o registro")
+            if revisao is not None and atual["atualizada_em"] != revisao:
+                raise ValueError("a licença foi atualizada em outra operação; recarregue o registro")
             ativas = self.contar_instalacoes_ativas(licenca_id)
             if int(dados["max_instalacoes_ativas"]) < ativas:
                 raise ValueError(
@@ -271,6 +305,23 @@ class RepositorioMemoria:
                 )
             self._licencas[licenca_id] = {**self._licencas[licenca_id], **dict(dados)}
             return dict(self._licencas[licenca_id])
+
+    def prorrogar_trial(self, licenca_id: str, novo_fim: datetime, operador: str,
+                        agora: datetime) -> Optional[dict[str, Any]]:
+        with self._lock:
+            atual = self._licencas.get(licenca_id)
+            if atual is None:
+                return None
+            status, detalhes = _dados_prorrogacao_trial(atual, novo_fim, operador, agora)
+            if atual["status"] == "expirada" and any(
+                l["codigo_ibge"] == atual["codigo_ibge"]
+                and l["status"] in {"ativa", "pendente", "suspensa"}
+                for l in self._licencas.values()
+            ):
+                raise ValueError("o município já possui outra licença em aberto")
+            self.registrar_evento_licenca(licenca_id, "trial_prorrogado", detalhes, agora)
+            atual.update(status=status, expira_em=novo_fim.isoformat(), atualizada_em=agora.isoformat())
+            return dict(atual)
 
     def associar_instalacao(self, instalacao_id: str, licenca_id: str,
                             status: str, quando: datetime) -> dict[str, Any]:
@@ -1134,17 +1185,20 @@ class RepositorioPostgres:
         return int(por_operador), int(por_instalacao)
 
     def atualizar_licenca(self, licenca_id: str,
-                          dados: dict[str, Any]) -> Optional[dict[str, Any]]:
+                          dados: dict[str, Any], *,
+                          revisao: Optional[str] = None) -> Optional[dict[str, Any]]:
         from sqlalchemy import text
         with self._engine.begin() as con:
             con.execute(text("SELECT pg_advisory_xact_lock(hashtext(:l))"), {"l": licenca_id})
-            plano_atual = con.execute(text(
-                "SELECT plano FROM licencas WHERE licenca_id=:l FOR UPDATE"
-            ), {"l": licenca_id}).scalar_one_or_none()
-            if plano_atual is None:
+            atual = con.execute(text(
+                "SELECT plano, atualizada_em FROM licencas WHERE licenca_id=:l FOR UPDATE"
+            ), {"l": licenca_id}).mappings().first()
+            if atual is None:
                 return None
-            if dados["plano"] != plano_atual:
+            if dados["plano"] != atual["plano"]:
                 raise ValueError("o plano da licença foi alterado; recarregue o registro")
+            if revisao is not None and atual["atualizada_em"].isoformat() != revisao:
+                raise ValueError("a licença foi atualizada em outra operação; recarregue o registro")
             ativas = con.execute(text(
                 "SELECT count(*) FROM instalacoes WHERE licenca_id=:l "
                 "AND status_instalacao='ativa'"
@@ -1162,6 +1216,33 @@ class RepositorioPostgres:
                 atualizada_em=:atualizada_em
                 WHERE licenca_id=:licenca_id"""), {**dados, "licenca_id": licenca_id})
         return self.obter_licenca(licenca_id) if (res.rowcount or 0) else None
+
+    def prorrogar_trial(self, licenca_id: str, novo_fim: datetime, operador: str,
+                        agora: datetime) -> Optional[dict[str, Any]]:
+        from sqlalchemy import text
+        from sqlalchemy.exc import IntegrityError
+
+        try:
+            with self._engine.begin() as con:
+                con.execute(text("SELECT pg_advisory_xact_lock(hashtext(:l))"), {"l": licenca_id})
+                atual = con.execute(text(
+                    "SELECT * FROM licencas WHERE licenca_id=:l FOR UPDATE"
+                ), {"l": licenca_id}).mappings().first()
+                if atual is None:
+                    return None
+                status, detalhes = _dados_prorrogacao_trial(atual, novo_fim, operador, agora)
+                prorrogada = con.execute(text("""UPDATE licencas SET
+                    status=:status, expira_em=:fim, atualizada_em=:agora
+                    WHERE licenca_id=:l RETURNING *
+                """), {"l": licenca_id, "status": status, "fim": novo_fim, "agora": agora}).mappings().one()
+                con.execute(text("""INSERT INTO eventos_licenca (licenca_id, acao, detalhes, quando)
+                    VALUES (:l, 'trial_prorrogado', :detalhes, :agora)
+                """), {"l": licenca_id, "detalhes": detalhes, "agora": agora})
+                return self._datas_iso(dict(prorrogada))
+        except IntegrityError as exc:
+            if getattr(getattr(exc.orig, "diag", None), "constraint_name", "") == "uq_licenca_municipio_em_aberto":
+                raise ValueError("o município já possui outra licença em aberto") from exc
+            raise
 
     def associar_instalacao(self, instalacao_id: str, licenca_id: str,
                             status: str, quando: datetime) -> dict[str, Any]:
